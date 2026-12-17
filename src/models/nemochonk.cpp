@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_nemochonk::load_arch_hparams(llama_model_loader & ml) {
@@ -169,6 +170,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     auto * ids = build_inp_out_ids();
     auto * x   = build_inp_embd(model.tok_embd);
 
+    // the indexer cache sits next to the attention cache and shares its cells
+    const auto * mctx_idx = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx)->get_idx();
+    GGML_ASSERT(mctx_idx != nullptr && mctx_idx->get_n_kv() == inp->mctx->get_attn()->get_n_kv());
+
     const int64_t n_stream = hparams.dsv4_hc_mult;
     auto * streams = ggml_repeat_4d(ctx0, ggml_reshape_2d(ctx0, x, 1, n_embd*n_tokens), n_stream, n_embd*n_tokens, 1, 1);
     auto read = [&](ggml_tensor * weights, ggml_tensor * norm, int il) {
@@ -193,7 +198,7 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
             auto * q = ggml_reshape_3d(ctx0, build_lora_mm(l.wq, cur), n_embd_head_k, n_head, n_tokens);
             auto * k = ggml_reshape_3d(ctx0, build_lora_mm(l.wk, cur), n_embd_head_k, hparams.n_head_kv(il), n_tokens);
             auto * v = ggml_reshape_3d(ctx0, build_lora_mm(l.wv, cur), n_embd_head_v, hparams.n_head_kv(il), n_tokens);
-            cur = build_attn(inp->get_attn(), l.wo, nullptr, q, k, v, nullptr, nullptr, nullptr, 1.0f/sqrtf(n_embd_head_k), il);
+            cur = build_dsa(inp->get_attn(), mctx_idx, cur, q, k, v, il);
         }
         write(l.hc_attn_mix, l.hc_attn_write, cur);
         if (l.ffn_norm) {
@@ -241,6 +246,75 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     res->t_embd = x;
     res->t_logits = build_lora_mm(model.output, x);
     cb(res->t_logits, "result_output", -1);
+}
+
+ggml_tensor * llama_model_nemochonk::graph::build_dsa(
+        llm_graph_input_attn_kv *      inp,
+        const llama_kv_cache_context * mctx_idx,
+        ggml_tensor * x,
+        ggml_tensor * q,
+        ggml_tensor * k,
+        ggml_tensor * v,
+        int           il) {
+    const auto & l = model.layers[il];
+    const auto * mctx_cur = inp->mctx;
+
+    const int64_t h = hparams.indexer_n_head;
+    const int64_t d = hparams.indexer_head_size;
+
+    // lightning indexer: one key per token, the queries score the cells of the layer
+    auto * iq = build_norm(x, l.indexer_q_norm, l.indexer_q_norm_b, LLM_NORM, il);
+    iq = ggml_reshape_3d(ctx0, build_lora_mm(l.indexer_attn_q_b, iq), d, h, n_tokens);
+
+    auto * ik = build_norm(build_lora_mm(l.indexer_attn_k, x), l.indexer_k_norm, l.indexer_k_norm_b, LLM_NORM, il);
+    ik = ggml_reshape_3d(ctx0, ik, d, 1, n_tokens);
+
+    // pre-scaled, so that the score tensor is not scaled afterwards
+    auto * iw = ggml_scale(ctx0, build_lora_mm(l.indexer_proj, x), 1.0f/sqrtf(float(d*h)));
+
+    // rotate q/k/v before they reach a quantized cache, as the dense path does
+    if (inp->self_k_rot[il]) {
+        q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
+        k = llama_mul_mat_hadamard(ctx0, k, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v = llama_mul_mat_hadamard(ctx0, v, inp->self_v_rot[il]);
+    }
+
+    ggml_build_forward_expand(gf, q);
+    ggml_build_forward_expand(gf, v);
+    ggml_build_forward_expand(gf, k);
+    ggml_build_forward_expand(gf, mctx_idx->cpy_k(ctx0, ik, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_k(ctx0, k,  inp->get_k_idxs(), il));
+    ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v,  inp->get_v_idxs(), il));
+
+    ik = mctx_idx->get_k(ctx0, il);
+    k  = mctx_cur->get_k(ctx0, il);
+    v  = mctx_cur->get_v(ctx0, il);
+
+    // split the ubatch into its streams, the caches carry one row per stream
+    const int64_t n_stream = ik->ne[3];
+    iq = ggml_view_4d(ctx0, iq, d, h, n_tokens/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
+    iw = ggml_view_4d(ctx0, iw, h, n_tokens/n_stream, 1, n_stream, iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
+
+    auto * mask = inp->self_attn_mask.raw;
+    auto * score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
+    cb(score, "indexer_score", il);
+
+    // only the top-k cells of each token stay visible
+    const int64_t n_top_k = std::min<int64_t>(score->ne[0], hparams.indexer_top_k);
+    auto * sel = build_top_k_mask(mask, ggml_cont(ctx0, ggml_top_k(ctx0, score, n_top_k)), il);
+    cb(sel, "kq_mask_dsa", il);
+
+    auto * out = build_attn_mha(q, k, v, sel, nullptr, nullptr, nullptr, nullptr, nullptr, n_top_k, 1.0f/sqrtf(float(n_embd_head_k)), il);
+    cb(out, "kqv_out", il);
+
+    // the rotation is its own inverse, so undo it on the value side of the output
+    if (inp->self_v_rot[il]) {
+        out = llama_mul_mat_hadamard(ctx0, out, inp->self_v_rot[il]);
+    }
+
+    return build_lora_mm(l.wo, out);
 }
 
 ggml_tensor * llama_model_nemochonk::graph::build_gdp(llm_graph_input_rs * inp, ggml_tensor * x, int il) {
