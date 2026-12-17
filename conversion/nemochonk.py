@@ -14,6 +14,8 @@ T = gguf.MODEL_TENSOR
 class NemoChonkModel(TextModel):
     model_arch = gguf.MODEL_ARCH.NEMOCHONK
     is_mistral_format = True
+    supports_mtp_export = True
+    supports_mtp_export = True
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -26,6 +28,10 @@ class NemoChonkModel(TextModel):
         self.blocks = re.findall(r"[M*][-E]?", pattern)
         if "".join(self.blocks) != pattern:
             raise ValueError(f"Invalid NemoChonk layer pattern: {pattern}")
+        if self.mtp_only:
+            raise ValueError("NemoChonk does not support an MTP-only export")
+        if self.mtp_only:
+            raise ValueError("NemoChonk does not support an MTP-only export")
         self.n_trunk = len(self.blocks)
         # the MTP head is one more block: attention and an expert FFN on a single residual stream
         self.has_mtp = not self.no_mtp and "mtp" in self.hparams
