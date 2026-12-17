@@ -1756,6 +1756,10 @@ struct llama_model_nemochonk : public llama_model_base {
         ggml_tensor * build_dsa(llm_graph_input_attn_kv * inp, const llama_kv_cache_context * mctx_idx,
                 ggml_tensor * x, ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, int il);
     };
+
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
+    };
 };
 
 struct llama_model_mistral_large4 : public llama_model_base {

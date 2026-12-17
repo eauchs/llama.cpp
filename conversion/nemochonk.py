@@ -26,6 +26,14 @@ class NemoChonkModel(TextModel):
         self.blocks = re.findall(r"[M*][-E]?", pattern)
         if "".join(self.blocks) != pattern:
             raise ValueError(f"Invalid NemoChonk layer pattern: {pattern}")
+        self.n_trunk = len(self.blocks)
+        # the MTP head is one more block: attention and an expert FFN on a single residual stream
+        self.has_mtp = not self.no_mtp and "mtp" in self.hparams
+        if self.has_mtp:
+            mtp = self.hparams["mtp"]
+            if mtp["n_layers"] != 1 or not mtp["is_moe"]:
+                raise ValueError("Unsupported NemoChonk MTP head")
+            self.blocks.append("*E")
         self.block_count = len(self.blocks)
         self.hparams["n_kv_heads"] = [0 if "M" in b else self.hparams["n_kv_heads"] for b in self.blocks]
         self.hparams["hidden_dim"] = [self.hparams["hidden_dim"] if "-" in b else 0 for b in self.blocks]
@@ -33,7 +41,7 @@ class NemoChonkModel(TextModel):
     @classmethod
     def filter_tensors(cls, item: tuple[str, Callable[[], Tensor]]) -> tuple[str, Callable[[], Tensor]] | None:
         name, gen = item
-        if name.startswith("mtp_"):
+        if name.startswith("mtp_") and cls.no_mtp:
             return None
         if name.endswith((".read_logit", ".write_logit", ".retention_logit", ".A_log")):
             name += ".weight"
@@ -74,6 +82,17 @@ class NemoChonkModel(TextModel):
         if gdp["decay"]["lower_bound"] is not None:
             w.add_ssm_decay_min(gdp["decay"]["lower_bound"])
         w.add_hyper_connection_count(residual["num_residuals"])
+        if self.has_mtp:
+            w.add_nextn_predict_layers(1)
+
+    # the longer prefixes first
+    _MTP_NAMES = {
+        "mtp_layers.0.": "layers.{bid}.",
+        "mtp_linear.":   "model.layers.{bid}.eh_proj.",
+        "mtp_norm_e.":   "model.layers.{bid}.enorm.",
+        "mtp_norm_h.":   "model.layers.{bid}.hnorm.",
+        "mtp_norm.":     "model.layers.{bid}.shared_head.norm.",
+    }
 
     def _reorder_updates(self, weight: Tensor) -> Tensor:
         # delta-net processes all heads of one update before the next update
@@ -92,6 +111,11 @@ class NemoChonkModel(TextModel):
             if name.startswith("layers."):
                 _, idx, rest = name.split(".", 2)
                 name = f"layers.{block_ids[int(idx)]}.{rest}"
+            else:
+                for src, dst in self._MTP_NAMES.items():
+                    if name.startswith(src):
+                        name = dst.format(bid=self.n_trunk) + name.removeprefix(src)
+                        break
             if name in tensors:
                 raise ValueError(f"Duplicate NemoChonk tensor: {name}")
             tensors[name] = load
