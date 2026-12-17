@@ -393,6 +393,17 @@ ggml_tensor * llama_model_nemochonk::graph::build_dsa(
     k  = mctx_cur->get_k(ctx0, il);
     v  = mctx_cur->get_v(ctx0, il);
 
+    // with at most top-k cells every visible cell is selected: the indexer only stores its keys
+    if (mctx_cur->get_n_kv() <= hparams.indexer_top_k) {
+        auto * out = build_attn_mha(q, k, v, inp->self_attn_mask.raw, inp->self_attn_mask.rows, nullptr, nullptr, nullptr, nullptr, 0,
+                1.0f/sqrtf(float(n_embd_head_k)), il);
+        cb(out, "kqv_out", il);
+        if (inp->self_v_rot[il]) {
+            out = llama_mul_mat_hadamard(ctx0, out, inp->self_v_rot[il]);
+        }
+        return build_lora_mm(l.wo, out);
+    }
+
     // split the ubatch into its streams, the caches carry one row per stream
     const int64_t n_stream = ik->ne[3];
     iq = ggml_view_4d(ctx0, iq, d, h, n_tokens/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
