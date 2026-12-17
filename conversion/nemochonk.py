@@ -85,6 +85,14 @@ class NemoChonkModel(TextModel):
         if self.has_mtp:
             w.add_nextn_predict_layers(1)
 
+    @staticmethod
+    def _fp8_round(weight: Tensor, scale: Tensor, block_size: int) -> Tensor:
+        # E4M3: 4 significant bits, subnormals below 2^-6, max 448
+        scale = scale.float().repeat_interleave(block_size, dim=1)
+        x = (weight.float() / scale).clamp(-448.0, 448.0)
+        step = torch.exp2(torch.floor(torch.log2(x.abs())).clamp(min=-6.0) - 3.0)
+        return torch.round(x / step) * step * scale
+
     # the longer prefixes first
     _MTP_NAMES = {
         "mtp_layers.0.": "layers.{bid}.",
@@ -100,11 +108,6 @@ class NemoChonkModel(TextModel):
         return weight.reshape(gdp["n_qk_heads"], gdp["num_householder"], -1, weight.shape[1]).transpose(0, 1).reshape_as(weight)
 
     def prepare_tensors(self):
-        if q := self.hparams.get("quantization"):
-            self.hparams["quantization_config"] = {
-                "quant_method": "fp8",
-                "weight_block_size": [q["block_size_out"], q["block_size_in"]],
-            }
         block_ids = [bid for bid, block in enumerate(self.blocks) for _ in block]
         tensors = {}
         for name, load in self.model_tensors.items():
@@ -119,6 +122,16 @@ class NemoChonkModel(TextModel):
             if name in tensors:
                 raise ValueError(f"Duplicate NemoChonk tensor: {name}")
             tensors[name] = load
+        # the BF16 weights hold the real values, qscale_weight is only their FP8 grid:
+        # round them to it as the reference does at load time, without rescaling them
+        if q := self.hparams.get("quantization"):
+            if q["qformat_weight"] != "fp8_e4m3" or q["block_size_out"] != 1:
+                raise ValueError("Unsupported NemoChonk weight quantization")
+            for name in [n for n in tensors if n.endswith(".qscale_weight")]:
+                scale = tensors.pop(name)
+                weight_name = name.removesuffix("qscale_weight") + "weight"
+                weight = tensors[weight_name]
+                tensors[weight_name] = lambda w=weight, s=scale, bs=q["block_size_in"]: self._fp8_round(w(), s(), bs)
         self.model_tensors = tensors
 
         for bid, block in enumerate(self.blocks):
