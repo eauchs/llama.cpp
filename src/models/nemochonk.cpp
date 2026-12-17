@@ -398,7 +398,9 @@ ggml_tensor * llama_model_nemochonk::graph::build_dsa(
     iq = ggml_view_4d(ctx0, iq, d, h, n_tokens/n_stream, n_stream, iq->nb[1], iq->nb[2], iq->nb[3]/n_stream, 0);
     iw = ggml_view_4d(ctx0, iw, h, n_tokens/n_stream, 1, n_stream, iw->nb[1], iw->nb[2]/n_stream, iw->nb[2]/n_stream, 0);
 
+    // the mask of the ubatch, one slice per stream like the caches
     auto * mask = inp->self_attn_mask.raw;
+    mask = ggml_reshape_4d(ctx0, mask, mask->ne[0], n_tokens/n_stream, 1, n_stream);
     auto * score = ggml_lightning_indexer(ctx0, iq, ik, iw, mask->type == GGML_TYPE_F16 ? mask : ggml_cast(ctx0, mask, GGML_TYPE_F16));
     cb(score, "indexer_score", il);
 
